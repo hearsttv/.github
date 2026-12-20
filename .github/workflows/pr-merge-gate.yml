@@ -1,0 +1,515 @@
+name: PR Merge Gate
+
+on:
+  workflow_call:
+    inputs:
+      default-base-branch:
+        description: Default trunk branch where the stack-base pin must be absent (defaults to repository default branch).
+        type: string
+        required: false
+        default: ''
+      require-stack-base-pin:
+        description: Require and validate the stack-base pin file on non-default-base PRs, and forbid it on default-base PRs.
+        type: boolean
+        required: false
+        default: true
+      stack-base-path:
+        description: Repository-relative path to the stacked-PR base pin JSON file.
+        type: string
+        required: false
+        default: budgets/stack-base.json
+      required-status-contexts:
+        description: Newline- or comma-separated GitHub commit status contexts (e.g. CircleCI jobs) required to succeed on head.sha. Leave empty to skip status polling.
+        type: string
+        required: false
+        default: ''
+      status-poll-timeout-seconds:
+        description: Maximum seconds to wait for required commit status contexts to succeed.
+        type: number
+        required: false
+        default: 1200
+      status-poll-interval-seconds:
+        description: Seconds between GitHub commit status polls while required contexts are pending or missing.
+        type: number
+        required: false
+        default: 15
+      timeout-minutes:
+        description: GitHub Actions job timeout in minutes.
+        type: number
+        required: false
+        default: 25
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  pr-merge-gate:
+    name: PR Merge Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: pr-merge-gate-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    steps:
+      - name: Validate pull_request event and repository boundary
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ] || [ -z "${PR_NUMBER}" ]; then
+            echo "ERROR: pr-merge-gate must be called from a pull_request event (got '${EVENT_NAME}')." >&2
+            exit 1
+          fi
+          if [ "${PR_HEAD_REPO}" != "${REPO}" ] || [ "${PR_BASE_REPO}" != "${REPO}" ]; then
+            echo "ERROR: Cross-repository or fork PRs are not eligible for pr-merge-gate (head='${PR_HEAD_REPO}', base='${PR_BASE_REPO}', repo='${REPO}')." >&2
+            exit 1
+          fi
+
+      - name: Checkout exact PR head commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Verify PR/base binding, stack pin, and required commit statuses
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REPO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BASE_BRANCH: ${{ inputs.default-base-branch }}
+          REQUIRE_STACK_BASE_PIN: ${{ inputs.require-stack-base-pin }}
+          STACK_BASE_PATH: ${{ inputs.stack-base-path }}
+          REQUIRED_STATUS_CONTEXTS: ${{ inputs.required-status-contexts }}
+          STATUS_POLL_TIMEOUT_SECONDS: ${{ inputs.status-poll-timeout-seconds }}
+          STATUS_POLL_INTERVAL_SECONDS: ${{ inputs.status-poll-interval-seconds }}
+        run: |
+          node - <<'EOF'
+          'use strict';
+
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const SHA_RE = /^[0-9a-f]{40}$/;
+          const ALLOWED_PIN_KEYS = new Set(['headBranch', 'baseBranch', 'baseSha', 'basePrNumber']);
+          const REQUIRED_PIN_KEYS = ['headBranch', 'baseBranch', 'baseSha'];
+
+          function requireEnv(name) {
+            const value = (process.env[name] || '').trim();
+            if (!value) {
+              throw new Error(`Missing required environment variable: ${name}`);
+            }
+            return value;
+          }
+
+          function parsePositiveInt(name, raw, minValue) {
+            const num = Number(raw);
+            if (!Number.isInteger(num) || num < minValue) {
+              throw new Error(`Invalid ${name}: expected integer >= ${minValue}, got "${raw}"`);
+            }
+            return num;
+          }
+
+          function parseRequiredContexts(raw) {
+            const seen = new Set();
+            const contexts = [];
+            for (const token of raw.split(/[\r\n,]+/)) {
+              const trimmed = token.trim();
+              if (trimmed && !seen.has(trimmed)) {
+                seen.add(trimmed);
+                contexts.push(trimmed);
+              }
+            }
+            return contexts;
+          }
+
+          function runGit(args) {
+            return execFileSync('git', args, {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim();
+          }
+
+          function checkIsAncestor(baseSha, headSha) {
+            try {
+              execFileSync('git', ['merge-base', '--is-ancestor', baseSha, headSha], {
+                stdio: ['ignore', 'ignore', 'pipe'],
+              });
+              return true;
+            } catch (err) {
+              if (err && typeof err === 'object' && err.status === 1) {
+                return false;
+              }
+              const stderr = err && err.stderr ? String(err.stderr).trim() : String(err);
+              throw new Error(`git merge-base --is-ancestor failed: ${stderr}`);
+            }
+          }
+
+          function sleep(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function githubGetJson(url, token, { retryTransient = false } = {}) {
+            const res = await fetch(url, {
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${token}`,
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'hearsttv-pr-merge-gate',
+              },
+            });
+            if (!res.ok) {
+              const isTransient = res.status === 429 || res.status >= 500;
+              const body = await res.text().catch(() => '');
+              const error = new Error(
+                `GitHub API GET ${url} failed (HTTP ${res.status}): ${body.slice(0, 300)}`,
+              );
+              error.transient = retryTransient && isTransient;
+              throw error;
+            }
+            return res.json();
+          }
+
+          async function verifyLivePullRequest({
+            apiUrl,
+            repo,
+            prNumber,
+            headRef,
+            headSha,
+            baseRef,
+            baseSha,
+            token,
+            phase,
+          }) {
+            const pr = await githubGetJson(`${apiUrl}/repos/${repo}/pulls/${prNumber}`, token);
+            if (!pr || typeof pr !== 'object') {
+              throw new Error(`[${phase}] Malformed GitHub PR response for #${prNumber}`);
+            }
+            if (pr.state !== 'open') {
+              throw new Error(`[${phase}] PR #${prNumber} is not open (state="${pr.state}")`);
+            }
+            const liveHeadRepo = pr.head && pr.head.repo ? pr.head.repo.full_name : '';
+            const liveBaseRepo = pr.base && pr.base.repo ? pr.base.repo.full_name : '';
+            if (liveHeadRepo !== repo || liveBaseRepo !== repo) {
+              throw new Error(
+                `[${phase}] PR #${prNumber} repo mismatch (head="${liveHeadRepo}", base="${liveBaseRepo}", expected="${repo}")`,
+              );
+            }
+            if (!pr.head || pr.head.ref !== headRef || pr.head.sha !== headSha) {
+              throw new Error(
+                `[${phase}] PR #${prNumber} head moved (live=${pr.head?.ref}@${pr.head?.sha}, event=${headRef}@${headSha})`,
+              );
+            }
+            if (!pr.base || pr.base.ref !== baseRef || pr.base.sha !== baseSha) {
+              throw new Error(
+                `[${phase}] PR #${prNumber} base changed/retargeted (live=${pr.base?.ref}@${pr.base?.sha}, event=${baseRef}@${baseSha})`,
+              );
+            }
+          }
+
+          function fetchAndVerifyBaseTip(baseRef, expectedBaseSha, phase) {
+            runGit([
+              'fetch',
+              '--no-tags',
+              '--quiet',
+              'origin',
+              '--',
+              `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`,
+            ]);
+            const fetchedBaseSha = runGit([
+              'rev-parse',
+              '--verify',
+              `refs/remotes/origin/${baseRef}^{commit}`,
+            ]);
+            if (fetchedBaseSha !== expectedBaseSha) {
+              throw new Error(
+                `[${phase}] Base branch origin/${baseRef} advanced (${fetchedBaseSha} !== ${expectedBaseSha}); rebase or re-run required.`,
+              );
+            }
+          }
+
+          function resolveSafeRepoPath(relativePath) {
+            const trimmed = relativePath.trim();
+            if (!trimmed || path.isAbsolute(trimmed)) {
+              throw new Error(`Invalid stack-base-path "${relativePath}": must be a relative path`);
+            }
+            const repoRoot = fs.realpathSync(process.cwd());
+            const resolved = path.resolve(repoRoot, trimmed);
+            const rel = path.relative(repoRoot, resolved);
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+              throw new Error(`Invalid stack-base-path "${relativePath}": escapes repository root`);
+            }
+            return resolved;
+          }
+
+          function verifyStackBasePin({ stackBasePath, defaultBaseBranch, headRef, baseRef, baseSha }) {
+            const fullPath = resolveSafeRepoPath(stackBasePath);
+            let stat = null;
+            try {
+              stat = fs.lstatSync(fullPath);
+            } catch (err) {
+              if (!err || err.code !== 'ENOENT') {
+                throw err;
+              }
+            }
+
+            if (baseRef === defaultBaseBranch) {
+              if (stat !== null) {
+                throw new Error(
+                  `Stale ${stackBasePath} must be removed on PRs targeting default branch "${defaultBaseBranch}".`,
+                );
+              }
+              return;
+            }
+
+            if (stat === null) {
+              throw new Error(
+                `${stackBasePath} is required for stacked PR targeting "${baseRef}" (default branch is "${defaultBaseBranch}").`,
+              );
+            }
+            if (!stat.isFile()) {
+              throw new Error(`${stackBasePath} must be a regular file (not a symlink or directory).`);
+            }
+
+            let pin;
+            try {
+              pin = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+            } catch (err) {
+              throw new Error(`Failed to parse ${stackBasePath} as JSON: ${err.message}`);
+            }
+
+            if (!pin || typeof pin !== 'object' || Array.isArray(pin)) {
+              throw new Error(`${stackBasePath} must contain a JSON object.`);
+            }
+
+            const keys = Object.keys(pin);
+            for (const key of keys) {
+              if (!ALLOWED_PIN_KEYS.has(key)) {
+                throw new Error(`Unexpected key "${key}" in ${stackBasePath}.`);
+              }
+            }
+            for (const reqKey of REQUIRED_PIN_KEYS) {
+              if (typeof pin[reqKey] !== 'string' || !pin[reqKey].trim()) {
+                throw new Error(`Missing or invalid string field "${reqKey}" in ${stackBasePath}.`);
+              }
+            }
+            if (!SHA_RE.test(pin.baseSha)) {
+              throw new Error(`Invalid baseSha "${pin.baseSha}" in ${stackBasePath}: expected 40-char hex SHA.`);
+            }
+            if ('basePrNumber' in pin) {
+              if (typeof pin.basePrNumber !== 'number' || !Number.isInteger(pin.basePrNumber) || pin.basePrNumber <= 0) {
+                throw new Error(`Invalid basePrNumber in ${stackBasePath}: expected positive integer.`);
+              }
+            }
+            if (pin.headBranch !== headRef || pin.baseBranch !== baseRef || pin.baseSha !== baseSha) {
+              throw new Error(
+                `${stackBasePath} mismatch: pin=(${pin.headBranch}, ${pin.baseBranch}, ${pin.baseSha}) vs PR=(${headRef}, ${baseRef}, ${baseSha}).`,
+              );
+            }
+          }
+
+          async function fetchCombinedStatuses({ apiUrl, repo, headSha, token }) {
+            const byContext = new Map();
+            const maxPages = 10;
+
+            for (let page = 1; page <= maxPages; page++) {
+              const url = `${apiUrl}/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`;
+              const data = await githubGetJson(url, token, { retryTransient: true });
+              if (!data || typeof data !== 'object' || !Array.isArray(data.statuses)) {
+                throw new Error(`Malformed GitHub combined status response for ${repo}@${headSha}`);
+              }
+              for (const entry of data.statuses) {
+                if (
+                  entry &&
+                  typeof entry === 'object' &&
+                  typeof entry.context === 'string' &&
+                  typeof entry.state === 'string' &&
+                  !byContext.has(entry.context)
+                ) {
+                  byContext.set(entry.context, entry.state);
+                }
+              }
+              if (data.statuses.length < 100) {
+                break;
+              }
+            }
+
+            return byContext;
+          }
+
+          async function pollRequiredStatuses({
+            apiUrl,
+            repo,
+            headSha,
+            token,
+            requiredContexts,
+            timeoutSeconds,
+            intervalSeconds,
+          }) {
+            const deadline = Date.now() + timeoutSeconds * 1000;
+            let lastSummary = '';
+
+            while (true) {
+              try {
+                const byContext = await fetchCombinedStatuses({ apiUrl, repo, headSha, token });
+                const states = requiredContexts.map((ctx) => ({
+                  ctx,
+                  state: byContext.get(ctx) || 'missing',
+                }));
+                lastSummary = states.map((s) => `${s.ctx}=${s.state}`).join(', ');
+
+                const failed = states.filter((s) => s.state === 'failure' || s.state === 'error');
+                if (failed.length > 0) {
+                  throw new Error(
+                    `Required commit status failed: ${failed.map((s) => `${s.ctx}=${s.state}`).join(', ')}`,
+                  );
+                }
+                if (states.every((s) => s.state === 'success')) {
+                  console.log(`All required commit statuses succeeded: ${lastSummary}`);
+                  return states;
+                }
+                console.log(`Waiting for required commit statuses: ${lastSummary}`);
+              } catch (err) {
+                const isNetworkErr =
+                  err &&
+                  typeof err === 'object' &&
+                  (err.transient === true || err.name === 'TypeError');
+                if (!isNetworkErr) {
+                  throw err;
+                }
+                console.warn(`Transient error polling commit statuses: ${err.message}`);
+              }
+
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) {
+                throw new Error(
+                  `Timed out after ${timeoutSeconds}s waiting for required commit statuses (${lastSummary || 'no status received'}).`,
+                );
+              }
+              await sleep(Math.min(intervalSeconds * 1000, remainingMs));
+            }
+          }
+
+          async function main() {
+            const token = requireEnv('GITHUB_TOKEN');
+            const apiUrl = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+            const repo = requireEnv('GITHUB_REPOSITORY');
+            const prNumber = parsePositiveInt('PR_NUMBER', requireEnv('PR_NUMBER'), 1);
+            const headRef = requireEnv('PR_HEAD_REF');
+            const headSha = requireEnv('PR_HEAD_SHA');
+            const baseRef = requireEnv('PR_BASE_REF');
+            const baseSha = requireEnv('PR_BASE_SHA');
+
+            if (!SHA_RE.test(headSha)) {
+              throw new Error(`Invalid PR_HEAD_SHA: "${headSha}"`);
+            }
+            if (!SHA_RE.test(baseSha)) {
+              throw new Error(`Invalid PR_BASE_SHA: "${baseSha}"`);
+            }
+
+            const defaultBaseBranch =
+              (process.env.DEFAULT_BASE_BRANCH || '').trim() || requireEnv('REPO_DEFAULT_BRANCH');
+            const requireStackBasePin = (process.env.REQUIRE_STACK_BASE_PIN || 'true').trim() === 'true';
+            const stackBasePath = (process.env.STACK_BASE_PATH || 'budgets/stack-base.json').trim();
+            const requiredContexts = parseRequiredContexts(process.env.REQUIRED_STATUS_CONTEXTS || '');
+            const timeoutSeconds = parsePositiveInt(
+              'status-poll-timeout-seconds',
+              process.env.STATUS_POLL_TIMEOUT_SECONDS || '1200',
+              1,
+            );
+            const intervalSeconds = parsePositiveInt(
+              'status-poll-interval-seconds',
+              process.env.STATUS_POLL_INTERVAL_SECONDS || '15',
+              5,
+            );
+
+            console.log(
+              `Validating PR #${prNumber} (${headRef}@${headSha} -> ${baseRef}@${baseSha}, defaultBase=${defaultBaseBranch})`,
+            );
+
+            const checkedOutHead = runGit(['rev-parse', 'HEAD']);
+            if (checkedOutHead !== headSha) {
+              throw new Error(`Checked-out HEAD (${checkedOutHead}) !== PR head SHA (${headSha})`);
+            }
+
+            await verifyLivePullRequest({
+              apiUrl,
+              repo,
+              prNumber,
+              headRef,
+              headSha,
+              baseRef,
+              baseSha,
+              token,
+              phase: 'initial',
+            });
+
+            fetchAndVerifyBaseTip(baseRef, baseSha, 'initial');
+
+            if (baseSha === headSha) {
+              throw new Error(`Refusing empty PR: base.sha equals head.sha (${headSha})`);
+            }
+
+            if (!checkIsAncestor(baseSha, headSha)) {
+              throw new Error(
+                `PR base ${baseSha} is not an ancestor of head ${headSha}; rebase required.`,
+              );
+            }
+
+            if (requireStackBasePin) {
+              verifyStackBasePin({ stackBasePath, defaultBaseBranch, headRef, baseRef, baseSha });
+              console.log(`Stack-base pin validation passed (${stackBasePath}).`);
+            }
+
+            if (requiredContexts.length > 0) {
+              await pollRequiredStatuses({
+                apiUrl,
+                repo,
+                headSha,
+                token,
+                requiredContexts,
+                timeoutSeconds,
+                intervalSeconds,
+              });
+
+              // Re-verify live PR coordinates and base branch tip after required statuses pass
+              // to close the race window on concurrent retargets or parent-branch advances.
+              await verifyLivePullRequest({
+                apiUrl,
+                repo,
+                prNumber,
+                headRef,
+                headSha,
+                baseRef,
+                baseSha,
+                token,
+                phase: 'post-status',
+              });
+              fetchAndVerifyBaseTip(baseRef, baseSha, 'post-status');
+            } else {
+              console.log('No required-status-contexts configured; skipping commit status polling.');
+            }
+
+            console.log(
+              `PR Merge Gate passed (pr=#${prNumber}, head=${headRef}@${headSha}, base=${baseRef}@${baseSha}).`,
+            );
+          }
+
+          main().catch((err) => {
+            console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+            process.exit(1);
+          });
+          EOF
