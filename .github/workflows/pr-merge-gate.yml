@@ -14,12 +14,12 @@ on:
         required: false
         default: true
       stack-base-path:
-        description: Repository-relative path to the stacked-PR base pin JSON file.
+        description: Repository-relative POSIX path to the stacked-PR base pin JSON file in the PR head commit tree.
         type: string
         required: false
         default: budgets/stack-base.json
       required-status-contexts:
-        description: Newline- or comma-separated GitHub commit status contexts (e.g. CircleCI jobs) required to succeed on head.sha. Leave empty to skip status polling.
+        description: Newline- or comma-separated exact GitHub commit status contexts (e.g. CircleCI jobs) required to succeed on head.sha. Leave empty to skip status polling.
         type: string
         required: false
         default: ''
@@ -29,7 +29,7 @@ on:
         required: false
         default: 1200
       status-poll-interval-seconds:
-        description: Seconds between GitHub commit status polls while required contexts are pending or missing.
+        description: Seconds between GitHub commit status polls while required contexts are pending or missing (minimum 5).
         type: number
         required: false
         default: 15
@@ -100,12 +100,11 @@ jobs:
           'use strict';
 
           const { execFileSync } = require('node:child_process');
-          const fs = require('node:fs');
-          const path = require('node:path');
 
           const SHA_RE = /^[0-9a-f]{40}$/;
           const ALLOWED_PIN_KEYS = new Set(['headBranch', 'baseBranch', 'baseSha', 'basePrNumber']);
           const REQUIRED_PIN_KEYS = ['headBranch', 'baseBranch', 'baseSha'];
+          const REGULAR_BLOB_MODES = new Set(['100644', '100755']);
 
           function requireEnv(name) {
             const value = (process.env[name] || '').trim();
@@ -117,7 +116,7 @@ jobs:
 
           function parsePositiveInt(name, raw, minValue) {
             const num = Number(raw);
-            if (!Number.isInteger(num) || num < minValue) {
+            if (!Number.isSafeInteger(num) || num < minValue) {
               throw new Error(`Invalid ${name}: expected integer >= ${minValue}, got "${raw}"`);
             }
             return num;
@@ -136,11 +135,36 @@ jobs:
             return contexts;
           }
 
-          function runGit(args) {
-            return execFileSync('git', args, {
+          function normalizeRepoRelativePath(rawPath) {
+            const trimmed = rawPath.trim();
+            if (!trimmed) {
+              throw new Error('Invalid stack-base-path: path must not be empty');
+            }
+            if (trimmed.includes('\0') || trimmed.includes('\\')) {
+              throw new Error(`Invalid stack-base-path "${rawPath}": must be a POSIX relative path`);
+            }
+            if (trimmed.startsWith('/') || trimmed.endsWith('/')) {
+              throw new Error(
+                `Invalid stack-base-path "${rawPath}": must not have leading or trailing slashes`,
+              );
+            }
+            const segments = trimmed.split('/');
+            for (const seg of segments) {
+              if (!seg || seg === '.' || seg === '..') {
+                throw new Error(
+                  `Invalid stack-base-path "${rawPath}": empty, ".", and ".." path segments are forbidden`,
+                );
+              }
+            }
+            return segments.join('/');
+          }
+
+          function runGit(args, { trim = true } = {}) {
+            const stdout = execFileSync('git', args, {
               encoding: 'utf8',
               stdio: ['ignore', 'pipe', 'pipe'],
-            }).trim();
+            });
+            return trim ? stdout.trim() : stdout;
           }
 
           function checkIsAncestor(baseSha, headSha) {
@@ -162,7 +186,7 @@ jobs:
             return new Promise((resolve) => setTimeout(resolve, ms));
           }
 
-          async function githubGetJson(url, token, { retryTransient = false } = {}) {
+          async function githubGetJson(url, token, { retryTransient = false, signal = undefined } = {}) {
             const res = await fetch(url, {
               headers: {
                 Accept: 'application/vnd.github+json',
@@ -170,6 +194,7 @@ jobs:
                 'X-GitHub-Api-Version': '2022-11-28',
                 'User-Agent': 'hearsttv-pr-merge-gate',
               },
+              signal,
             });
             if (!res.ok) {
               const isTransient = res.status === 429 || res.status >= 500;
@@ -241,93 +266,130 @@ jobs:
             }
           }
 
-          function resolveSafeRepoPath(relativePath) {
-            const trimmed = relativePath.trim();
-            if (!trimmed || path.isAbsolute(trimmed)) {
-              throw new Error(`Invalid stack-base-path "${relativePath}": must be a relative path`);
+          function inspectHeadTreePath(headSha, normalizedPath) {
+            const raw = runGit(
+              ['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', headSha, '--', normalizedPath],
+              { trim: false },
+            );
+            const records = raw.split('\0').filter((record) => record.length > 0);
+            const entries = [];
+            for (const record of records) {
+              const tabIdx = record.indexOf('\t');
+              if (tabIdx === -1) {
+                throw new Error(`Malformed git ls-tree output for ${normalizedPath}`);
+              }
+              const meta = record.slice(0, tabIdx).split(' ');
+              const entryPath = record.slice(tabIdx + 1);
+              if (meta.length !== 3) {
+                throw new Error(`Malformed git ls-tree metadata for ${normalizedPath}`);
+              }
+              entries.push({ mode: meta[0], type: meta[1], oid: meta[2], path: entryPath });
             }
-            const repoRoot = fs.realpathSync(process.cwd());
-            const resolved = path.resolve(repoRoot, trimmed);
-            const rel = path.relative(repoRoot, resolved);
-            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-              throw new Error(`Invalid stack-base-path "${relativePath}": escapes repository root`);
-            }
-            return resolved;
+            return entries;
           }
 
-          function verifyStackBasePin({ stackBasePath, defaultBaseBranch, headRef, baseRef, baseSha }) {
-            const fullPath = resolveSafeRepoPath(stackBasePath);
-            let stat = null;
-            try {
-              stat = fs.lstatSync(fullPath);
-            } catch (err) {
-              if (!err || err.code !== 'ENOENT') {
-                throw err;
-              }
-            }
+          function verifyStackBasePin({
+            headSha,
+            stackBasePath,
+            defaultBaseBranch,
+            headRef,
+            baseRef,
+            baseSha,
+          }) {
+            const normalizedPath = normalizeRepoRelativePath(stackBasePath);
+            const entries = inspectHeadTreePath(headSha, normalizedPath);
 
             if (baseRef === defaultBaseBranch) {
-              if (stat !== null) {
+              if (entries.length > 0) {
                 throw new Error(
-                  `Stale ${stackBasePath} must be removed on PRs targeting default branch "${defaultBaseBranch}".`,
+                  `Stale ${normalizedPath} must be removed from commit ${headSha} on PRs targeting default branch "${defaultBaseBranch}".`,
                 );
               }
               return;
             }
 
-            if (stat === null) {
+            if (entries.length === 0) {
               throw new Error(
-                `${stackBasePath} is required for stacked PR targeting "${baseRef}" (default branch is "${defaultBaseBranch}").`,
+                `${normalizedPath} is required as a committed regular file in ${headSha} for stacked PR targeting "${baseRef}" (default branch is "${defaultBaseBranch}").`,
               );
             }
-            if (!stat.isFile()) {
-              throw new Error(`${stackBasePath} must be a regular file (not a symlink or directory).`);
+            if (entries.length !== 1 || entries[0].path !== normalizedPath) {
+              throw new Error(
+                `Expected exact tree entry for ${normalizedPath} in ${headSha}, got ${entries.length} entries.`,
+              );
             }
 
+            const entry = entries[0];
+            if (entry.type !== 'blob' || !REGULAR_BLOB_MODES.has(entry.mode)) {
+              throw new Error(
+                `${normalizedPath} in ${headSha} must be a regular committed file (mode 100644/100755), got ${entry.mode} ${entry.type}.`,
+              );
+            }
+            if (!SHA_RE.test(entry.oid)) {
+              throw new Error(`Unexpected Git blob OID "${entry.oid}" for ${normalizedPath}.`);
+            }
+
+            const rawBlob = runGit(['cat-file', 'blob', entry.oid], { trim: false });
             let pin;
             try {
-              pin = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+              pin = JSON.parse(rawBlob);
             } catch (err) {
-              throw new Error(`Failed to parse ${stackBasePath} as JSON: ${err.message}`);
+              throw new Error(`Failed to parse ${normalizedPath} as JSON: ${err.message}`);
             }
 
             if (!pin || typeof pin !== 'object' || Array.isArray(pin)) {
-              throw new Error(`${stackBasePath} must contain a JSON object.`);
+              throw new Error(`${normalizedPath} must contain a JSON object.`);
             }
 
             const keys = Object.keys(pin);
             for (const key of keys) {
               if (!ALLOWED_PIN_KEYS.has(key)) {
-                throw new Error(`Unexpected key "${key}" in ${stackBasePath}.`);
+                throw new Error(`Unexpected key "${key}" in ${normalizedPath}.`);
               }
             }
             for (const reqKey of REQUIRED_PIN_KEYS) {
               if (typeof pin[reqKey] !== 'string' || !pin[reqKey].trim()) {
-                throw new Error(`Missing or invalid string field "${reqKey}" in ${stackBasePath}.`);
+                throw new Error(`Missing or invalid string field "${reqKey}" in ${normalizedPath}.`);
               }
             }
             if (!SHA_RE.test(pin.baseSha)) {
-              throw new Error(`Invalid baseSha "${pin.baseSha}" in ${stackBasePath}: expected 40-char hex SHA.`);
+              throw new Error(
+                `Invalid baseSha "${pin.baseSha}" in ${normalizedPath}: expected 40-char hex SHA.`,
+              );
             }
             if ('basePrNumber' in pin) {
-              if (typeof pin.basePrNumber !== 'number' || !Number.isInteger(pin.basePrNumber) || pin.basePrNumber <= 0) {
-                throw new Error(`Invalid basePrNumber in ${stackBasePath}: expected positive integer.`);
+              if (
+                typeof pin.basePrNumber !== 'number' ||
+                !Number.isSafeInteger(pin.basePrNumber) ||
+                pin.basePrNumber <= 0
+              ) {
+                throw new Error(`Invalid basePrNumber in ${normalizedPath}: expected positive integer.`);
               }
             }
             if (pin.headBranch !== headRef || pin.baseBranch !== baseRef || pin.baseSha !== baseSha) {
               throw new Error(
-                `${stackBasePath} mismatch: pin=(${pin.headBranch}, ${pin.baseBranch}, ${pin.baseSha}) vs PR=(${headRef}, ${baseRef}, ${baseSha}).`,
+                `${normalizedPath} mismatch: pin=(${pin.headBranch}, ${pin.baseBranch}, ${pin.baseSha}) vs PR=(${headRef}, ${baseRef}, ${baseSha}).`,
               );
             }
           }
 
-          async function fetchCombinedStatuses({ apiUrl, repo, headSha, token }) {
+          async function fetchCombinedStatuses({ apiUrl, repo, headSha, token, deadline }) {
             const byContext = new Map();
-            const maxPages = 10;
+            const maxPages = 20;
+            let truncated = false;
 
             for (let page = 1; page <= maxPages; page++) {
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) {
+                const timeoutErr = new Error('Deadline exceeded before commit status request');
+                timeoutErr.isDeadlineExceeded = true;
+                throw timeoutErr;
+              }
               const url = `${apiUrl}/repos/${repo}/commits/${headSha}/status?per_page=100&page=${page}`;
-              const data = await githubGetJson(url, token, { retryTransient: true });
+              const data = await githubGetJson(url, token, {
+                retryTransient: true,
+                signal: AbortSignal.timeout(remainingMs),
+              });
               if (!data || typeof data !== 'object' || !Array.isArray(data.statuses)) {
                 throw new Error(`Malformed GitHub combined status response for ${repo}@${headSha}`);
               }
@@ -345,9 +407,12 @@ jobs:
               if (data.statuses.length < 100) {
                 break;
               }
+              if (page === maxPages) {
+                truncated = true;
+              }
             }
 
-            return byContext;
+            return { byContext, truncated };
           }
 
           async function pollRequiredStatuses({
@@ -363,8 +428,20 @@ jobs:
             let lastSummary = '';
 
             while (true) {
+              if (Date.now() >= deadline) {
+                throw new Error(
+                  `Timed out after ${timeoutSeconds}s waiting for required commit statuses (${lastSummary || 'no status received'}).`,
+                );
+              }
+
               try {
-                const byContext = await fetchCombinedStatuses({ apiUrl, repo, headSha, token });
+                const { byContext, truncated } = await fetchCombinedStatuses({
+                  apiUrl,
+                  repo,
+                  headSha,
+                  token,
+                  deadline,
+                });
                 const states = requiredContexts.map((ctx) => ({
                   ctx,
                   state: byContext.get(ctx) || 'missing',
@@ -377,12 +454,33 @@ jobs:
                     `Required commit status failed: ${failed.map((s) => `${s.ctx}=${s.state}`).join(', ')}`,
                   );
                 }
+                if (truncated && states.some((s) => s.state === 'missing')) {
+                  throw new Error(
+                    `GitHub commit status list was truncated at 2,000 entries while required contexts remained missing (${lastSummary}).`,
+                  );
+                }
                 if (states.every((s) => s.state === 'success')) {
+                  if (Date.now() >= deadline) {
+                    throw new Error(
+                      `Timed out after ${timeoutSeconds}s waiting for required commit statuses (${lastSummary}).`,
+                    );
+                  }
                   console.log(`All required commit statuses succeeded: ${lastSummary}`);
                   return states;
                 }
                 console.log(`Waiting for required commit statuses: ${lastSummary}`);
               } catch (err) {
+                if (
+                  err &&
+                  typeof err === 'object' &&
+                  (err.isDeadlineExceeded ||
+                    err.name === 'TimeoutError' ||
+                    err.name === 'AbortError')
+                ) {
+                  throw new Error(
+                    `Timed out after ${timeoutSeconds}s waiting for required commit statuses (${lastSummary || 'no status received'}).`,
+                  );
+                }
                 const isNetworkErr =
                   err &&
                   typeof err === 'object' &&
@@ -445,6 +543,8 @@ jobs:
               throw new Error(`Checked-out HEAD (${checkedOutHead}) !== PR head SHA (${headSha})`);
             }
 
+            fetchAndVerifyBaseTip(baseRef, baseSha, 'initial');
+
             await verifyLivePullRequest({
               apiUrl,
               repo,
@@ -457,8 +557,6 @@ jobs:
               phase: 'initial',
             });
 
-            fetchAndVerifyBaseTip(baseRef, baseSha, 'initial');
-
             if (baseSha === headSha) {
               throw new Error(`Refusing empty PR: base.sha equals head.sha (${headSha})`);
             }
@@ -470,7 +568,14 @@ jobs:
             }
 
             if (requireStackBasePin) {
-              verifyStackBasePin({ stackBasePath, defaultBaseBranch, headRef, baseRef, baseSha });
+              verifyStackBasePin({
+                headSha,
+                stackBasePath,
+                defaultBaseBranch,
+                headRef,
+                baseRef,
+                baseSha,
+              });
               console.log(`Stack-base pin validation passed (${stackBasePath}).`);
             }
 
@@ -484,24 +589,24 @@ jobs:
                 timeoutSeconds,
                 intervalSeconds,
               });
-
-              // Re-verify live PR coordinates and base branch tip after required statuses pass
-              // to close the race window on concurrent retargets or parent-branch advances.
-              await verifyLivePullRequest({
-                apiUrl,
-                repo,
-                prNumber,
-                headRef,
-                headSha,
-                baseRef,
-                baseSha,
-                token,
-                phase: 'post-status',
-              });
-              fetchAndVerifyBaseTip(baseRef, baseSha, 'post-status');
             } else {
               console.log('No required-status-contexts configured; skipping commit status polling.');
             }
+
+            // Re-verify base branch tip and live PR coordinates at completion to detect
+            // PR retargets or parent-branch advances observed during gate execution.
+            fetchAndVerifyBaseTip(baseRef, baseSha, 'final');
+            await verifyLivePullRequest({
+              apiUrl,
+              repo,
+              prNumber,
+              headRef,
+              headSha,
+              baseRef,
+              baseSha,
+              token,
+              phase: 'final',
+            });
 
             console.log(
               `PR Merge Gate passed (pr=#${prNumber}, head=${headRef}@${headSha}, base=${baseRef}@${baseSha}).`,
